@@ -1,8 +1,9 @@
 {
-  "version": "2.0.0",
-  "tag": "v2.0.0",
+  "version": "2.0.1",
+  "tag": "v2.0.1",
   "asset": "multi-zalo-ban-moi.zip",
-  "download_url": "https://github.com/updatekienthuc174/multi-zalo-updates/releases/download/v2.0.0/multi-zalo-ban-moi.zip",
+  "download_url": "https://github.com/updatekienthuc174/multi-zalo-updates/releases/download/v2.0.1/multi-zalo-ban-moi.zip",
   "latest_download_url": "https://github.com/updatekienthuc174/multi-zalo-updates/releases/latest/download/multi-zalo-ban-moi.zip",
-  "notes": "Bản cập nhật Multi Zalo 2.0.0"
+  "sha256": "02715b4416e980dd2dec1927c39ea4af7b33e16aef58721bc69fbcdb15132420",
+  "notes": "Bản cập nhật Multi Zalo 2.0.1"
 }
