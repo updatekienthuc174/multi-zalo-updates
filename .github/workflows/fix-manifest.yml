@@ -1,0 +1,110 @@
+name: Fix manifest
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The ban phat hanh can sua manifest"
+        required: true
+        default: "v2.1.7"
+        type: string
+      version:
+        description: "Phien ban ghi trong manifest.json"
+        required: true
+        default: "2.1.7"
+        type: string
+      sha256:
+        description: "SHA-256 cua zip exe"
+        required: true
+        default: "7203103e296ba2bd2b20d14c3bc8f51a2333298e43d9ecb6c4a091ceea027951"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  fix-manifest:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag }}
+      VERSION: ${{ inputs.version }}
+      SHA256: ${{ inputs.sha256 }}
+      PYTHONUTF8: "1"
+    steps:
+      - name: Download, fix and replace manifest asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work verify
+          gh release download "$TAG" --pattern "manifest.json" --dir work --clobber
+          echo "Manifest before:"
+          cat work/manifest.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path("work/manifest.json")
+          manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+          if not isinstance(manifest, dict):
+              manifest = {}
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          repo = os.environ["GH_REPO"]
+          url = f"https://github.com/{repo}/releases/download/{tag}/multi-zalo-ban-moi.zip"
+          manifest["version"] = version
+          manifest["tag"] = tag
+          if "release_tag" in manifest:
+              manifest["release_tag"] = tag
+          manifest["asset"] = "multi-zalo-ban-moi.zip"
+          for key in ["file_name", "filename", "file"]:
+              if key in manifest:
+                  manifest[key] = "multi-zalo-ban-moi.zip"
+          # All URL fields point at the versioned exe zip of this release.
+          for key in ["url", "download_url", "downloadUrl", "download", "link", "latest", "latest_download_url", "latestDownloadUrl", "latest_url"]:
+              manifest[key] = url
+          manifest["package_type"] = "exe"
+          for key in ["packageType", "type", "kind"]:
+              if key in manifest:
+                  manifest[key] = "exe"
+          manifest["sha256"] = os.environ["SHA256"]
+          for key in ["sha_256", "checksum", "hash"]:
+              if key in manifest:
+                  manifest[key] = os.environ["SHA256"]
+          path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("Manifest after:")
+          print(json.dumps(manifest, ensure_ascii=True, indent=2))
+          PY
+          gh release upload "$TAG" work/manifest.json --clobber
+          gh release view "$TAG" --json url,tagName,assets
+
+      - name: Verify latest manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No tag = latest release.
+          gh release download --pattern "manifest.json" --dir verify --clobber
+          echo "Latest manifest:"
+          cat verify/manifest.json
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          manifest = json.loads(Path("verify/manifest.json").read_text(encoding="utf-8-sig"))
+          tag = os.environ["TAG"]
+          repo = os.environ["GH_REPO"]
+          url = f"https://github.com/{repo}/releases/download/{tag}/multi-zalo-ban-moi.zip"
+          checks = {
+              "version": os.environ["VERSION"],
+              "url": url,
+              "download_url": url,
+              "latest": url,
+              "latest_download_url": url,
+              "package_type": "exe",
+              "sha256": os.environ["SHA256"],
+          }
+          for key, expected in checks.items():
+              actual = manifest.get(key)
+              print(key, "=", actual)
+              assert actual == expected, f"{key}: {actual!r} != {expected!r}"
+          print("Latest manifest verified OK")
+          PY
