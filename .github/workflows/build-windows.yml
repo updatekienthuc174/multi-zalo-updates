@@ -6,17 +6,17 @@ on:
       source_tag:
         description: "The ban nguon (de trong = ban phat hanh moi nhat, tru the dich)"
         required: false
-        default: "v2.1.6"
+        default: "v2.2.3"
         type: string
       release_tag:
-        description: "The ban phat hanh Windows se tao"
+        description: "The ban phat hanh Windows se tao/thay the tai san"
         required: true
-        default: "v2.1.7"
+        default: "v2.2.3"
         type: string
       version:
         description: "Phien ban ghi trong manifest.json"
         required: true
-        default: "2.1.7"
+        default: "2.2.3"
         type: string
 
 permissions:
@@ -59,7 +59,7 @@ jobs:
           Expand-Archive -Path "download\\multi-zalo-ban-moi.zip" -DestinationPath src -Force
           Get-ChildItem src -Recurse | ForEach-Object { $_.FullName }
 
-      - name: Build PyInstaller onedir and package release assets
+      - name: Build PyInstaller onedir, verify tkinter, package release assets
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -120,6 +120,10 @@ jobs:
           dist_dir = Path.cwd() / "dist"
           work_dir = Path.cwd() / "build"
           cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed", "--optimize", "2", "--noupx", "--name", "MultiZalo", "--distpath", dist_dir, "--workpath", work_dir, "--specpath", work_dir, "--paths", root]
+          # Keep Tcl/Tk: always collect tkinter and its submodules.
+          cmd += ["--collect-all", "tkinter"]
+          for hidden in ["tkinter", "_tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox", "tkinter.simpledialog", "tkinter.scrolledtext", "tkinter.colorchooser", "tkinter.font", "PIL.ImageTk"]:
+              cmd += ["--hidden-import", hidden]
           icons = [p for p in root.rglob("*.ico") if usable(p)]
           icons.sort(key=lambda p: (depth(p), str(p).lower()))
           if icons:
@@ -131,14 +135,14 @@ jobs:
               elif child.is_file() and child.suffix.lower() in {".json", ".ini", ".cfg", ".conf", ".toml", ".yaml", ".yml", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".ttf", ".otf", ".wav", ".mp3", ".db", ".sqlite"} and child.name.lower() != "manifest.json":
                   cmd += ["--add-data", str(child) + os.pathsep + "."]
           # Exclude optional/heavy modules only when the source never mentions them.
-          # QtWebEngineCore/QtWebChannel/QtWidgets are kept: the app uses them.
+          # Never exclude tkinter/_tkinter/Tcl/Tk. Keep QtWebEngineCore/QtWebChannel/QtWidgets.
           qt_candidates = ["Qt3DAnimation", "Qt3DCore", "Qt3DExtras", "Qt3DInput", "Qt3DLogic", "Qt3DRender", "QtBluetooth", "QtCharts", "QtDataVisualization", "QtDesigner", "QtHelp", "QtLocation", "QtMultimedia", "QtMultimediaWidgets", "QtNfc", "QtPdf", "QtPdfWidgets", "QtPositioning", "QtQml", "QtQuick", "QtQuick3D", "QtQuickControls2", "QtQuickWidgets", "QtRemoteObjects", "QtScxml", "QtSensors", "QtSerialPort", "QtSpatialAudio", "QtSql", "QtStateMachine", "QtTest", "QtTextToSpeech", "QtUiTools", "QtWebEngineQuick"]
           excludes = []
           for short in qt_candidates:
               if short not in all_text:
                   excludes.append("PySide6." + short)
                   excludes.append("PyQt6." + short)
-          for module in ["tkinter", "_tkinter", "unittest", "test", "idlelib", "lib2to3", "ensurepip", "venv", "pydoc", "doctest", "pandas", "numpy", "scipy", "matplotlib", "sklearn", "cv2", "torch", "tensorflow", "playwright", "selenium", "pygame", "kivy", "flet"]:
+          for module in ["unittest", "idlelib", "lib2to3", "ensurepip", "venv", "pydoc", "doctest", "pandas", "numpy", "scipy", "matplotlib", "sklearn", "cv2", "torch", "tensorflow", "playwright", "selenium", "pygame", "kivy", "flet"]:
               if module not in all_text:
                   excludes.append(module)
           print("Excluding unused modules:", ", ".join(excludes))
@@ -157,14 +161,15 @@ jobs:
                   raise SystemExit("PyInstaller did not create an exe.")
               exe = candidates[0]
           built_dir = exe.parent
+          internal = built_dir / "_internal"
           print("Exe:", exe)
 
           def dir_size(path):
               return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
           print("Size before prune MB:", round(dir_size(built_dir) / 1048576, 1))
-          # Prune translations/locales/debug/test payloads that are not needed at runtime.
+          # Prune translations/locales/debug payloads. Never prune Tcl/Tk data or DLLs.
           for path in sorted(built_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
-              if path.is_dir() and path.name in {"__pycache__", "tests", "test"} and "_internal" in path.parts:
+              if path.is_dir() and path.name == "__pycache__" and "_internal" in path.parts:
                   shutil.rmtree(path, ignore_errors=True)
               elif path.is_file():
                   if path.suffix.lower() in {".pdb", ".lib", ".exp", ".a", ".debug"}:
@@ -173,15 +178,38 @@ jobs:
                       path.unlink(missing_ok=True)
                   elif path.parent.name == "translations" and path.suffix.lower() == ".qm" and not any(tag in path.stem for tag in ["_vi", "_en", "qt_vi", "qt_en"]):
                       path.unlink(missing_ok=True)
-          if "tkinter" not in all_text:
-              internal = built_dir / "_internal"
-              for name in ["_tcl_data", "_tk_data", "tcl86t.dll", "tk86t.dll", "_tkinter.pyd"]:
-                  target = internal / name
-                  if target.is_dir():
-                      shutil.rmtree(target, ignore_errors=True)
-                  elif target.exists():
-                      target.unlink(missing_ok=True)
           print("Size after prune MB:", round(dir_size(built_dir) / 1048576, 1))
+
+          # Verify Tcl/Tk is bundled and the exe self-test passes.
+          tk_pyd = sorted(internal.glob("_tkinter*.pyd")) if internal.exists() else []
+          tcl_dll = sorted(internal.glob("tcl*.dll")) if internal.exists() else []
+          tk_dll = sorted(internal.glob("tk*.dll")) if internal.exists() else []
+          tcl_data = [p for p in [internal / "_tcl_data", internal / "tcl", built_dir / "tcl"] if p.exists()]
+          tk_data = [p for p in [internal / "_tk_data", internal / "tk", built_dir / "tk"] if p.exists()]
+          tkinter_pkg = [p for p in [internal / "tkinter", internal / "_internal" / "tkinter"] if p.exists()]
+          print("_tkinter pyd:", [p.name for p in tk_pyd])
+          print("Tcl DLL:", [p.name for p in tcl_dll])
+          print("Tk DLL:", [p.name for p in tk_dll])
+          print("Tcl data:", [str(p) for p in tcl_data])
+          print("Tk data:", [str(p) for p in tk_data])
+          print("tkinter package:", [str(p) for p in tkinter_pkg])
+          if not tk_pyd:
+              raise SystemExit("Missing _tkinter*.pyd in _internal")
+          if not tcl_dll or not tk_dll:
+              raise SystemExit("Missing Tcl/Tk DLLs in _internal")
+          print("Running exe self-test: --kiem-tra-tkinter")
+          try:
+              check = subprocess.run([str(exe), "--kiem-tra-tkinter"], cwd=built_dir, timeout=90, capture_output=True, text=True, encoding="utf-8", errors="replace")
+          except subprocess.TimeoutExpired as exc:
+              print("Self-test stdout:", exc.stdout)
+              print("Self-test stderr:", exc.stderr)
+              raise SystemExit("--kiem-tra-tkinter timed out after 90s")
+          print("Self-test exit code:", check.returncode)
+          print("Self-test stdout:", check.stdout)
+          print("Self-test stderr:", check.stderr)
+          if check.returncode != 0:
+              raise SystemExit("--kiem-tra-tkinter failed")
+          print("Tkinter verification OK")
 
           release_dir = Path.cwd() / "release"
           release_dir.mkdir(exist_ok=True)
@@ -193,11 +221,10 @@ jobs:
                   if path.is_file():
                       archive.write(path, path.relative_to(built_dir))
           sha256 = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-          version = os.environ.get("VERSION", "2.1.7")
-          tag = os.environ.get("RELEASE_TAG", "v2.1.7")
+          version = os.environ.get("VERSION", "2.2.3")
+          tag = os.environ.get("RELEASE_TAG", "v2.2.3")
           repo = os.environ.get("GITHUB_REPOSITORY", "updatekienthuc174/multi-zalo-updates")
-          download_url = "https://github.com/" + repo + "/releases/download/" + tag + "/multi-zalo-ban-moi.zip"
-          latest_url = "https://github.com/" + repo + "/releases/latest/download/multi-zalo-ban-moi.zip"
+          url = "https://github.com/" + repo + "/releases/download/" + tag + "/multi-zalo-ban-moi.zip"
           manifest = {}
           source_manifest = Path("download") / "manifest.json"
           if source_manifest.exists():
@@ -207,19 +234,25 @@ jobs:
                       manifest = loaded
               except Exception as exc:
                   print("Warning: cannot parse source manifest:", exc)
-          def set_alias(aliases, value):
-              for key in aliases:
-                  if key in manifest:
-                      manifest[key] = value
-                      return
-              manifest[aliases[0]] = value
-          set_alias(["version"], version)
-          set_alias(["tag", "release_tag"], tag)
-          set_alias(["asset", "file_name", "filename", "file"], "multi-zalo-ban-moi.zip")
-          set_alias(["download_url", "downloadUrl", "url", "download", "link"], download_url)
-          set_alias(["latest_download_url", "latestDownloadUrl"], latest_url)
-          set_alias(["sha256", "sha_256", "checksum", "hash"], sha256)
-          set_alias(["notes", "note", "description"], "Ban cap nhat Multi Zalo " + version + " (Windows, PyInstaller onedir)")
+          manifest["version"] = version
+          manifest["tag"] = tag
+          if "release_tag" in manifest:
+              manifest["release_tag"] = tag
+          manifest["asset"] = "multi-zalo-ban-moi.zip"
+          for key in ["file_name", "filename", "file"]:
+              if key in manifest:
+                  manifest[key] = "multi-zalo-ban-moi.zip"
+          for key in ["url", "download_url", "downloadUrl", "download", "link", "latest", "latest_download_url", "latestDownloadUrl", "latest_url"]:
+              manifest[key] = url
+          manifest["package_type"] = "exe"
+          for key in ["packageType", "type", "kind"]:
+              if key in manifest:
+                  manifest[key] = "exe"
+          manifest["sha256"] = sha256
+          for key in ["sha_256", "checksum", "hash"]:
+              if key in manifest:
+                  manifest[key] = sha256
+          manifest["notes"] = "Ban cap nhat Multi Zalo " + version + " (Windows, PyInstaller onedir)"
           (release_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           print("Zip size MB:", round(zip_path.stat().st_size / 1048576, 1))
           print("Zip SHA-256:", sha256)
@@ -229,7 +262,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Build failed." }
           Get-ChildItem release | Format-Table Name, Length
 
-      - name: Create release with exe zip and manifest
+      - name: Create or replace release assets with exe zip and manifest
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
