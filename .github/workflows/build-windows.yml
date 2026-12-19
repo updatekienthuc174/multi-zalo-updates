@@ -6,17 +6,17 @@ on:
       source_tag:
         description: "The ban nguon (de trong = ban phat hanh moi nhat, tru the dich)"
         required: false
-        default: "v2.1.3"
+        default: "v2.1.6"
         type: string
       release_tag:
         description: "The ban phat hanh Windows se tao"
         required: true
-        default: "v2.1.4"
+        default: "v2.1.7"
         type: string
       version:
         description: "Phien ban ghi trong manifest.json"
         required: true
-        default: "2.1.4"
+        default: "2.1.7"
         type: string
 
 permissions:
@@ -68,6 +68,7 @@ jobs:
           import hashlib
           import json
           import os
+          import shutil
           import subprocess
           import sys
           import zipfile
@@ -107,20 +108,18 @@ jobs:
               raise SystemExit("No Python entry point found in source zip.")
           root = entry.parent
           print("Entry:", entry.relative_to(src))
-          print("Root:", root)
 
           req = root / "requirements.txt"
           requirements_text = ""
           if req.exists():
               requirements_text = req.read_text(encoding="utf-8", errors="ignore")
               run([sys.executable, "-m", "pip", "install", "-r", req])
-          else:
-              print("No requirements.txt next to entry point.")
           run([sys.executable, "-m", "pip", "install", "pyinstaller"])
 
+          all_text = requirements_text + "\n" + "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in py_files[:200])
           dist_dir = Path.cwd() / "dist"
           work_dir = Path.cwd() / "build"
-          cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed", "--name", "MultiZalo", "--distpath", dist_dir, "--workpath", work_dir, "--specpath", work_dir, "--paths", root]
+          cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed", "--optimize", "2", "--noupx", "--name", "MultiZalo", "--distpath", dist_dir, "--workpath", work_dir, "--specpath", work_dir, "--paths", root]
           icons = [p for p in root.rglob("*.ico") if usable(p)]
           icons.sort(key=lambda p: (depth(p), str(p).lower()))
           if icons:
@@ -131,8 +130,21 @@ jobs:
                   cmd += ["--add-data", str(child) + os.pathsep + child.name]
               elif child.is_file() and child.suffix.lower() in {".json", ".ini", ".cfg", ".conf", ".toml", ".yaml", ".yml", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".ttf", ".otf", ".wav", ".mp3", ".db", ".sqlite"} and child.name.lower() != "manifest.json":
                   cmd += ["--add-data", str(child) + os.pathsep + "."]
-          all_text = requirements_text + "\n" + "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in py_files[:200])
-          for package in ["customtkinter", "tkinterdnd2", "flet", "nicegui", "dearpygui", "kivy", "fake_useragent", "curl_cffi", "tls_client", "undetected_chromedriver", "webdriver_manager", "pystray", "plyer", "qrcode"]:
+          # Exclude optional/heavy modules only when the source never mentions them.
+          # QtWebEngineCore/QtWebChannel/QtWidgets are kept: the app uses them.
+          qt_candidates = ["Qt3DAnimation", "Qt3DCore", "Qt3DExtras", "Qt3DInput", "Qt3DLogic", "Qt3DRender", "QtBluetooth", "QtCharts", "QtDataVisualization", "QtDesigner", "QtHelp", "QtLocation", "QtMultimedia", "QtMultimediaWidgets", "QtNfc", "QtPdf", "QtPdfWidgets", "QtPositioning", "QtQml", "QtQuick", "QtQuick3D", "QtQuickControls2", "QtQuickWidgets", "QtRemoteObjects", "QtScxml", "QtSensors", "QtSerialPort", "QtSpatialAudio", "QtSql", "QtStateMachine", "QtTest", "QtTextToSpeech", "QtUiTools", "QtWebEngineQuick"]
+          excludes = []
+          for short in qt_candidates:
+              if short not in all_text:
+                  excludes.append("PySide6." + short)
+                  excludes.append("PyQt6." + short)
+          for module in ["tkinter", "_tkinter", "unittest", "test", "idlelib", "lib2to3", "ensurepip", "venv", "pydoc", "doctest", "pandas", "numpy", "scipy", "matplotlib", "sklearn", "cv2", "torch", "tensorflow", "playwright", "selenium", "pygame", "kivy", "flet"]:
+              if module not in all_text:
+                  excludes.append(module)
+          print("Excluding unused modules:", ", ".join(excludes))
+          for module in excludes:
+              cmd += ["--exclude-module", module]
+          for package in ["customtkinter", "tkinterdnd2", "nicegui", "dearpygui", "fake_useragent", "curl_cffi", "tls_client", "undetected_chromedriver", "webdriver_manager", "pystray", "plyer", "qrcode"]:
               if package in all_text:
                   cmd += ["--collect-all", package]
           cmd.append(entry)
@@ -147,6 +159,30 @@ jobs:
           built_dir = exe.parent
           print("Exe:", exe)
 
+          def dir_size(path):
+              return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+          print("Size before prune MB:", round(dir_size(built_dir) / 1048576, 1))
+          # Prune translations/locales/debug/test payloads that are not needed at runtime.
+          for path in sorted(built_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+              if path.is_dir() and path.name in {"__pycache__", "tests", "test"} and "_internal" in path.parts:
+                  shutil.rmtree(path, ignore_errors=True)
+              elif path.is_file():
+                  if path.suffix.lower() in {".pdb", ".lib", ".exp", ".a", ".debug"}:
+                      path.unlink(missing_ok=True)
+                  elif path.parent.name == "qtwebengine_locales" and path.name not in {"vi.pak", "en-US.pak"}:
+                      path.unlink(missing_ok=True)
+                  elif path.parent.name == "translations" and path.suffix.lower() == ".qm" and not any(tag in path.stem for tag in ["_vi", "_en", "qt_vi", "qt_en"]):
+                      path.unlink(missing_ok=True)
+          if "tkinter" not in all_text:
+              internal = built_dir / "_internal"
+              for name in ["_tcl_data", "_tk_data", "tcl86t.dll", "tk86t.dll", "_tkinter.pyd"]:
+                  target = internal / name
+                  if target.is_dir():
+                      shutil.rmtree(target, ignore_errors=True)
+                  elif target.exists():
+                      target.unlink(missing_ok=True)
+          print("Size after prune MB:", round(dir_size(built_dir) / 1048576, 1))
+
           release_dir = Path.cwd() / "release"
           release_dir.mkdir(exist_ok=True)
           zip_path = release_dir / "multi-zalo-ban-moi.zip"
@@ -157,8 +193,8 @@ jobs:
                   if path.is_file():
                       archive.write(path, path.relative_to(built_dir))
           sha256 = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-          version = os.environ.get("VERSION", "2.1.4")
-          tag = os.environ.get("RELEASE_TAG", "v2.1.4")
+          version = os.environ.get("VERSION", "2.1.7")
+          tag = os.environ.get("RELEASE_TAG", "v2.1.7")
           repo = os.environ.get("GITHUB_REPOSITORY", "updatekienthuc174/multi-zalo-updates")
           download_url = "https://github.com/" + repo + "/releases/download/" + tag + "/multi-zalo-ban-moi.zip"
           latest_url = "https://github.com/" + repo + "/releases/latest/download/multi-zalo-ban-moi.zip"
@@ -185,6 +221,7 @@ jobs:
           set_alias(["sha256", "sha_256", "checksum", "hash"], sha256)
           set_alias(["notes", "note", "description"], "Ban cap nhat Multi Zalo " + version + " (Windows, PyInstaller onedir)")
           (release_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("Zip size MB:", round(zip_path.stat().st_size / 1048576, 1))
           print("Zip SHA-256:", sha256)
           print(json.dumps(manifest, ensure_ascii=True, indent=2))
           '@ | Set-Content -Path build_release.py -Encoding utf8
