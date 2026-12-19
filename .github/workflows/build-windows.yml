@@ -1,0 +1,262 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Thẻ bản nguồn (để trống = bản phát hành mới nhất, trừ thẻ đích)"
+        required: false
+        default: ""
+        type: string
+      release_tag:
+        description: "Thẻ bản phát hành Windows sẽ tạo"
+        required: true
+        default: "v2.0.6"
+        type: string
+      version:
+        description: "Phiên bản ghi trong manifest.json"
+        required: true
+        default: "2.0.6"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE_TAG: ${{ inputs.source_tag }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download latest source zip asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path download, src, release | Out-Null
+          $sourceTag = $env:SOURCE_TAG
+          if (-not $sourceTag) {
+            $releases = gh release list --limit 20 --json tagName,isDraft,isPrerelease | ConvertFrom-Json
+            $sourceTag = ($releases | Where-Object { -not $_.isDraft -and $_.tagName -ne $env:RELEASE_TAG } | Select-Object -First 1).tagName
+          }
+          if (-not $sourceTag) { throw "Không tìm thấy bản phát hành nguồn." }
+          Write-Host "Bản nguồn: $sourceTag"
+          "SOURCE_TAG_RESOLVED=$sourceTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          gh release download $sourceTag --pattern "multi-zalo-ban-moi.zip" --pattern "manifest.json" --dir download --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Tải tệp đính kèm từ $sourceTag thất bại." }
+          Expand-Archive -Path "download\\multi-zalo-ban-moi.zip" -DestinationPath src -Force
+          Write-Host "Cây tệp nguồn:"
+          Get-ChildItem src -Recurse | ForEach-Object { $_.FullName }
+
+      - name: Build PyInstaller onedir and package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import ast
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          def run(cmd, check=True, cwd=None):
+              print("+", " ".join(str(c) for c in cmd), flush=True)
+              result = subprocess.run([str(c) for c in cmd], cwd=cwd)
+              if check and result.returncode != 0:
+                  raise SystemExit(result.returncode)
+              return result.returncode
+
+          def depth(path, root):
+              return len(path.relative_to(root).parts)
+
+          root = Path("src").resolve()
+          while True:
+              has_project = any(root.glob("*.py")) or any(root.glob("*.pyw")) or any(root.glob("*.spec")) or (root / "requirements.txt").exists()
+              subdirs = [p for p in root.iterdir() if p.is_dir() and p.name not in {"__pycache__", ".git"}]
+              if has_project or len(subdirs) != 1:
+                  break
+              root = subdirs[0]
+          print("Thư mục nguồn:", root)
+
+          skip_dirs = {"__pycache__", ".git", ".venv", "venv", "env", "build", "dist", "site-packages", "node_modules"}
+          py_files = []
+          for path in root.rglob("*"):
+              if path.is_file() and path.suffix.lower() in {".py", ".pyw"} and not (set(path.relative_to(root).parts) & skip_dirs):
+                  py_files.append(path)
+          py_files.sort(key=lambda p: (depth(p, root), str(p).lower()))
+          print("Tệp Python:")
+          for path in py_files:
+              print(" -", path.relative_to(root))
+          if not py_files and not list(root.rglob("*.spec")):
+              raise SystemExit("Không tìm thấy tệp Python hoặc .spec trong zip nguồn.")
+
+          # Cài phụ thuộc
+          req_candidates = [p for p in root.rglob("requirements*.txt") if not (set(p.relative_to(root).parts) & skip_dirs) and "dev" not in p.name.lower() and "test" not in p.name.lower()]
+          req_candidates.sort(key=lambda p: (0 if p.name == "requirements.txt" else 1, depth(p, root)))
+          requirements_text = ""
+          if req_candidates:
+              requirements_text = req_candidates[0].read_text(encoding="utf-8", errors="ignore")
+              print("requirements:", req_candidates[0].relative_to(root))
+              run([sys.executable, "-m", "pip", "install", "-r", req_candidates[0]])
+          else:
+              print("Không có requirements.txt; suy ra phụ thuộc từ import.")
+              local_names = {p.stem for p in py_files} | {p.name for p in root.iterdir() if p.is_dir()}
+              imports = set()
+              for path in py_files:
+                  try:
+                      tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+                  except SyntaxError:
+                      continue
+                  for node in ast.walk(tree):
+                      if isinstance(node, ast.Import):
+                          imports.update(alias.name.split(".")[0] for alias in node.names)
+                      elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                          imports.add(node.module.split(".")[0])
+              package_map = {"PIL": "Pillow", "cv2": "opencv-python", "bs4": "beautifulsoup4", "yaml": "PyYAML", "dotenv": "python-dotenv", "Crypto": "pycryptodome", "win32api": "pywin32", "win32gui": "pywin32", "win32con": "pywin32", "wx": "wxPython", "telegram": "python-telegram-bot", "fake_useragent": "fake-useragent", "websocket": "websocket-client", "socketio": "python-socketio", "firebase_admin": "firebase-admin", "googleapiclient": "google-api-python-client", "fpdf": "fpdf2"}
+              stdlib = getattr(sys, "stdlib_module_names", set())
+              packages = []
+              for name in sorted(imports):
+                  if name in stdlib or name in local_names or name in {"tkinter", "_tkinter"}:
+                      continue
+                  package = package_map.get(name, name)
+                  if package not in packages:
+                      packages.append(package)
+              print("Gói suy ra:", packages)
+              for package in packages:
+                  if run([sys.executable, "-m", "pip", "install", package], check=False) != 0:
+                      print("Cảnh báo: không cài được", package)
+          run([sys.executable, "-m", "pip", "install", "pyinstaller"])
+
+          # Chọn điểm vào
+          preferred = ["main.py", "app.py", "run.py", "multizalo.py", "multi_zalo.py", "multi-zalo.py", "gui.py", "launcher.py", "start.py", "__main__.py", "main.pyw", "app.pyw"]
+          entry = None
+          for name in preferred:
+              matches = [p for p in py_files if p.name.lower() == name]
+              if matches:
+                  entry = matches[0]
+                  break
+          if entry is None:
+              scored = []
+              for path in py_files:
+                  text = path.read_text(encoding="utf-8", errors="ignore")
+                  score = 0
+                  if "__main__" in text:
+                      score += 10
+                  if re.search(r"tkinter|customtkinter|PyQt|PySide|wx\\.|flet|kivy|dearpygui", text):
+                      score += 8
+                  if path.suffix.lower() == ".pyw":
+                      score += 5
+                  score -= depth(path, root)
+                  scored.append((score, path.stat().st_size, path))
+              scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+              if scored and scored[0][0] > 0:
+                  entry = scored[0][2]
+          dist_dir = Path.cwd() / "dist"
+          work_dir = Path.cwd() / "build"
+          if entry is not None:
+              print("Điểm vào:", entry.relative_to(root))
+              cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--windowed", "--name", "MultiZalo", "--distpath", dist_dir, "--workpath", work_dir, "--specpath", work_dir, "--paths", root]
+              icons = sorted(root.rglob("*.ico"), key=lambda p: (depth(p, root), str(p).lower()))
+              icons = [p for p in icons if not (set(p.relative_to(root).parts) & skip_dirs)]
+              if icons:
+                  cmd += ["--icon", icons[0]]
+              data_dirs = {"assets", "asset", "images", "image", "icons", "icon", "data", "templates", "static", "resources", "res", "config", "configs", "settings", "lang", "locales", "translations", "themes", "fonts", "sounds", "audio", "docs", "help"}
+              for child in sorted(root.iterdir(), key=lambda p: p.name.lower()):
+                  if child.is_dir() and child.name.lower() in data_dirs:
+                      cmd += ["--add-data", str(child) + os.pathsep + child.name]
+                  elif child.is_file() and child.suffix.lower() in {".json", ".ini", ".cfg", ".conf", ".toml", ".yaml", ".yml", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".ttf", ".otf", ".wav", ".mp3", ".db", ".sqlite"} and child.name.lower() != "manifest.json":
+                      cmd += ["--add-data", str(child) + os.pathsep + "."]
+              all_text = requirements_text + "\n" + "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in py_files[:200])
+              for package in ["customtkinter", "tkinterdnd2", "flet", "nicegui", "dearpygui", "kivy", "fake_useragent", "curl_cffi", "tls_client", "undetected_chromedriver", "webdriver_manager", "pystray", "plyer", "qrcode"]:
+                  if package in all_text:
+                      cmd += ["--collect-all", package]
+              cmd.append(entry)
+              run(cmd, cwd=root)
+          else:
+              specs = sorted(root.rglob("*.spec"), key=lambda p: (depth(p, root), str(p).lower()))
+              print("Dùng tệp spec:", specs[0].relative_to(root))
+              run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", dist_dir, "--workpath", work_dir, specs[0]], cwd=root)
+
+          exe_candidates = [p for p in dist_dir.rglob("*.exe") if "_internal" not in p.parts]
+          if not exe_candidates:
+              raise SystemExit("PyInstaller không tạo được tệp .exe.")
+          exe_candidates.sort(key=lambda p: (0 if p.name.lower() == "multizalo.exe" else 1, -p.stat().st_size))
+          exe = exe_candidates[0]
+          built_dir = exe.parent
+          print("Tệp thực thi:", exe)
+
+          release_dir = Path.cwd() / "release"
+          release_dir.mkdir(exist_ok=True)
+          zip_path = release_dir / "multi-zalo-ban-moi.zip"
+          if zip_path.exists():
+              zip_path.unlink()
+          with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+              for path in sorted(built_dir.rglob("*")):
+                  if path.is_file():
+                      archive.write(path, path.relative_to(built_dir))
+          sha256 = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+          version = os.environ.get("VERSION", "2.0.6")
+          tag = os.environ.get("RELEASE_TAG", "v2.0.6")
+          repo = os.environ.get("GITHUB_REPOSITORY", "updatekienthuc174/multi-zalo-updates")
+          download_url = "https://github.com/" + repo + "/releases/download/" + tag + "/multi-zalo-ban-moi.zip"
+          latest_url = "https://github.com/" + repo + "/releases/latest/download/multi-zalo-ban-moi.zip"
+          manifest = {}
+          source_manifest = Path("download") / "manifest.json"
+          if source_manifest.exists():
+              try:
+                  loaded = json.loads(source_manifest.read_text(encoding="utf-8-sig"))
+                  if isinstance(loaded, dict):
+                      manifest = loaded
+              except Exception as exc:
+                  print("Cảnh báo: không đọc được manifest nguồn:", exc)
+          def set_alias(aliases, value):
+              for key in aliases:
+                  if key in manifest:
+                      manifest[key] = value
+                      return
+              manifest[aliases[0]] = value
+          set_alias(["version"], version)
+          set_alias(["tag", "release_tag"], tag)
+          set_alias(["asset", "file_name", "filename", "file"], "multi-zalo-ban-moi.zip")
+          set_alias(["download_url", "downloadUrl", "url", "download", "link"], download_url)
+          set_alias(["latest_download_url", "latestDownloadUrl"], latest_url)
+          set_alias(["sha256", "sha_256", "checksum", "hash"], sha256)
+          set_alias(["notes", "note", "description"], "Bản cập nhật Multi Zalo " + version + " (Windows, PyInstaller onedir)")
+          (release_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          print("SHA-256 zip:", sha256)
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          '@ | Set-Content -Path build_release.py -Encoding utf8
+          python build_release.py
+          if ($LASTEXITCODE -ne 0) { throw "Build thất bại." }
+          Get-ChildItem release | Format-Table Name, Length
+
+      - name: Create release with exe zip and manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $title = "Multi Zalo $env:RELEASE_TAG"
+          $notes = "Bản cập nhật Multi Zalo phiên bản $env:VERSION (Windows, PyInstaller onedir).`n`nGiải nén tệp đính kèm ``multi-zalo-ban-moi.zip`` và chạy ``MultiZalo.exe``. Tệp ``manifest.json`` chứa thông tin phiên bản, URL tải và SHA-256."
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG "release\\multi-zalo-ban-moi.zip" "release\\manifest.json" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Tải tệp lên bản phát hành thất bại." }
+            gh release edit $env:RELEASE_TAG --title $title --notes $notes --draft=false --prerelease=false --latest
+          } else {
+            gh release create $env:RELEASE_TAG "release\\multi-zalo-ban-moi.zip" "release\\manifest.json" --title $title --notes $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Tạo/cập nhật bản phát hành thất bại." }
+          gh release view $env:RELEASE_TAG --json url,tagName,assets
